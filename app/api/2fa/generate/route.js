@@ -2,13 +2,15 @@ import { NextResponse } from "next/server";
 import * as OTPAuth from "otpauth";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { encryptSecret, isEncryptionConfigError } from "@/lib/crypto";
+import { encryptSecret, decryptSecret, isEncryptionConfigError } from "@/lib/crypto";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
-// Generates a fresh TOTP secret, stores it (encrypted) against the user's profile, and
-// returns the otpauth:// URL for the QR code plus the raw base32 key for manual entry.
+// Returns the otpauth:// URL for the QR code plus the raw base32 key for manual entry,
+// creating the TOTP secret (stored encrypted on the profile) if there isn't one yet.
+// A pending secret is REUSED, so reloading the page after switching to the authenticator
+// app doesn't silently invalidate the entry the user just added.
 // two_factor_enabled stays false until the user proves they've set it up, via /api/2fa/verify.
 //
 // IMPORTANT: once 2FA is enabled this REFUSES. It used to replace the secret for any
@@ -26,7 +28,7 @@ export async function POST() {
     const admin = createAdminClient();
     const { data: profile } = await admin
       .from("profiles")
-      .select("two_factor_enabled")
+      .select("two_factor_enabled, two_factor_secret")
       .eq("id", user.id)
       .maybeSingle();
     if (profile?.two_factor_enabled) {
@@ -36,7 +38,16 @@ export async function POST() {
       );
     }
 
-    const secret = new OTPAuth.Secret({ size: 20 });
+    let pending = null;
+    if (profile?.two_factor_secret) {
+      try {
+        pending = OTPAuth.Secret.fromBase32(decryptSecret(profile.two_factor_secret));
+      } catch {
+        pending = null; // unreadable (e.g. rotated key) - make a new one
+      }
+    }
+
+    const secret = pending ?? new OTPAuth.Secret({ size: 20 });
     const totp = new OTPAuth.TOTP({
       issuer: "AKIBA",
       label: user.email || user.id,
@@ -46,11 +57,13 @@ export async function POST() {
       secret,
     });
 
-    const { error } = await admin
-      .from("profiles")
-      .update({ two_factor_secret: encryptSecret(secret.base32) })
-      .eq("id", user.id);
-    if (error) throw new Error(error.message);
+    if (!pending) {
+      const { error } = await admin
+        .from("profiles")
+        .update({ two_factor_secret: encryptSecret(secret.base32) })
+        .eq("id", user.id);
+      if (error) throw new Error(error.message);
+    }
 
     return NextResponse.json(
       { otpauth_url: totp.toString(), manual_key: secret.base32 },
