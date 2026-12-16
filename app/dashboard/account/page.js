@@ -172,6 +172,7 @@ export default function AccountPage() {
             icon={ShieldCheck}
             label={t("account.twofa")}
             value={profile?.two_factor_enabled ? t("account.enabled") : t("account.notSetUp")}
+            href="/two-factor-setup?from=account"
           />
           <PasskeyManager />
           <SettingsRow
